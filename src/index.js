@@ -218,18 +218,38 @@ export function eventMayCreateSettledDisposition(eventName, payload, config) {
 }
 
 export async function reportStatus(client, result) {
+  let currentStatus = null;
+  if (typeof client.latestStatusForContext === "function") {
+    currentStatus = await client.latestStatusForContext(result.sha);
+    if (
+      result.state !== "success" &&
+      !shouldReportStatus(currentStatus, result)
+    ) {
+      return false;
+    }
+  }
+
   if (result.state === "success") {
     const livePr = await client.pullRequest(result.prNumber);
+    if (String(livePr?.state ?? "").toLowerCase() === "closed") {
+      return false;
+    }
     const liveSha = String(livePr?.head?.sha ?? "");
     const liveBaseSha = String(livePr?.base?.sha ?? "");
     if (liveSha !== result.sha) {
       return false;
     }
     if (liveBaseSha !== result.baseSha) {
-      await client.setStatus(result.sha, {
+      const staleResult = {
         state: "failure",
         description: "Pull request changed during evaluation; retry required.",
-      });
+      };
+      if (shouldReportStatus(currentStatus, staleResult)) {
+        await client.setStatus(result.sha, staleResult);
+      }
+      return false;
+    }
+    if (!shouldReportStatus(currentStatus, result)) {
       return false;
     }
   }

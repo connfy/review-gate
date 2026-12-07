@@ -28,6 +28,10 @@ configuration into every repository.
 ## Decision
 
 Choose option 4. `CI_BUDGET_MINUTES` is opt-in, absent/empty by default.
+`CI_BILLED_BUDGET_MINUTES` is an optional positive integer limit on sum-of-jobs billed
+minutes using GitHub's runner multipliers (10× macOS, 2× Windows, 1× Linux) applied
+to automatic workflows (explicit `workflow_dispatch`, `release`, and
+`.github/workflows/release*` workflows are exempt from the billed-minute cap).
 `CI_BUDGET_MODE` defaults to `report`; only explicit `cancel` can mutate Actions
 state. Invalid configuration disables the feature and logs its reason. There
 are no per-repository overrides: all current settings are deployment-scoped,

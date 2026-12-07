@@ -28,6 +28,7 @@ function expiresAt(config, now) {
 
 export function resolveCiBudgetConfig(env = {}) {
   const minutesText = String(env.CI_BUDGET_MINUTES ?? "").trim();
+  const billedText = String(env.CI_BILLED_BUDGET_MINUTES ?? "").trim();
   const mode = String(env.CI_BUDGET_MODE ?? "report").trim();
   const statusContext = String(
     env.CI_BUDGET_STATUS_CONTEXT ?? CI_BUDGET_STATUS_CONTEXT,
@@ -53,11 +54,18 @@ export function resolveCiBudgetConfig(env = {}) {
   ) {
     error =
       "CI_BUDGET_MINUTES must be positive decimal minutes with whole-millisecond precision";
+  } else if (
+    billedText &&
+    (!/^[1-9]\d*$/.test(billedText) ||
+      !Number.isSafeInteger(Number(billedText)))
+  ) {
+    error = "CI_BILLED_BUDGET_MINUTES must be a positive integer";
   }
   return {
     enabled: Boolean(minutesText) && error === null,
     minutes: Number(minutesText),
     budgetMs: Number(minutesText) * 60_000,
+    billedMinutes: billedText ? Number(billedText) : null,
     mode,
     statusContext,
     maxRuns,
@@ -118,7 +126,36 @@ const NOT_STARTED = Object.freeze({
   deadline: null,
   elapsedMs: 0,
   exceeded: false,
+  billedMinutes: 0,
+  activeMultiplier: 0,
 });
+
+export function runnerBillingMultiplier(labels = []) {
+  const normalized = Array.isArray(labels)
+    ? labels.map((label) => String(label ?? "").toLowerCase())
+    : [];
+  if (
+    normalized.some(
+      (label) => label.includes("macos") || label.startsWith("xcode-"),
+    )
+  ) {
+    return 10;
+  }
+  if (normalized.some((label) => label.includes("windows"))) {
+    return 2;
+  }
+  return 1;
+}
+
+export function isBilledBudgetExempt(run) {
+  const event = String(run?.event ?? "").toLowerCase();
+  const path = String(run?.path ?? "");
+  return (
+    event === "workflow_dispatch" ||
+    event === "release" ||
+    path.startsWith(".github/workflows/release")
+  );
+}
 
 // GitHub concludes a run `skipped` only when none of its jobs started (each was
 // skipped, typically by its `if:`). It consumed no CI time, so the run object
@@ -130,8 +167,16 @@ function concludedWithoutJobs(run) {
 // A workflow is a pipeline, not a sum of parallel runner minutes. Use its
 // executed jobs to exclude the initial runner queue and avoid updated_at (a
 // mutable run timestamp) as a completion clock. Dependency gaps after the first
-// job starts are part of the pipeline's wall time.
-export function ciBudgetTiming(run, jobs, budgetMs, now = Date.now()) {
+// job starts are part of the pipeline's wall time. `billedMinutes` additionally
+// sums rounded per-job minutes scaled by GitHub's OS billing multiplier (10x
+// macOS, 2x Windows, 1x Linux) to catch expensive-runner runaways early.
+export function ciBudgetTiming(
+  run,
+  jobs,
+  budgetMs,
+  now = Date.now(),
+  { trackBilled = false } = {},
+) {
   if (
     run.status === "completed" &&
     jobs.some((job) => job.status !== "completed")
@@ -176,12 +221,36 @@ export function ciBudgetTiming(run, jobs, budgetMs, now = Date.now()) {
     }
     end = Math.max(...ends);
   }
+  let billedMinutes = 0;
+  let activeMultiplier = 0;
+  if (trackBilled) {
+    for (let index = 0; index < executed.length; index += 1) {
+      const job = executed[index];
+      const jobStart = starts[index];
+      const mult = runnerBillingMultiplier(job.labels);
+      let jobEnd = now;
+      if (job.status === "completed") {
+        jobEnd = timestamp(job.completed_at);
+        if (jobEnd === null || jobEnd < jobStart || jobEnd > now) {
+          throw new Error(
+            "CI budget: incomplete job completion times; retry required",
+          );
+        }
+      } else {
+        activeMultiplier += mult;
+      }
+      const jobMs = Math.max(0, jobEnd - jobStart);
+      billedMinutes += (jobMs > 0 ? Math.ceil(jobMs / 60_000) : 0) * mult;
+    }
+  }
   const elapsedMs = end - startedAt;
   return {
     startedAt,
     deadline: startedAt + budgetMs,
     elapsedMs,
     exceeded: elapsedMs > budgetMs,
+    billedMinutes,
+    activeMultiplier,
   };
 }
 
@@ -268,6 +337,7 @@ async function enqueue(namespace, ref, config, now) {
       metadata: {
         ...ref,
         budgetMs: config.budgetMs,
+        billedMinutesLimit: config.billedMinutes,
         nextCheckAt: now,
         expiresAt: expiration,
       },
@@ -315,13 +385,13 @@ export async function evaluateCiRun(env, ref, config, options = {}) {
     throw new Error("CI budget: invalid workflow run reference");
   }
   const namespace = requireQueue(env);
-  const now = options.now ?? Date.now();
+  const enqueueNow = options.now ?? Date.now();
   const key = queueKey(ref);
   // Queue an active attempt before API evaluation so failures stay retryable.
   // A signed completed attempt needs no future check; its caller queues it
   // only if this evaluation fails.
   if (!options.fromSweep && !options.completedRun) {
-    await enqueue(namespace, ref, config, now);
+    await enqueue(namespace, ref, config, enqueueNow);
   }
   const access = await (
     options.getInstallationAccess ?? getCachedInstallationAccess
@@ -355,35 +425,83 @@ export async function evaluateCiRun(env, ref, config, options = {}) {
         config.statusContext,
       )
     : new RepoClient(access.token, ref.owner, ref.repo, config.statusContext);
-  const run =
+  let run =
     options.completedRun ?? (await client.workflowRun(ref.runId, ref.attempt));
-  if (
-    Number(run.id) !== ref.runId ||
-    Number(run.run_attempt) !== ref.attempt ||
-    !/^[0-9a-f]{40}$/.test(run.head_sha ?? "")
-  ) {
-    throw new Error(
-      "CI budget: workflow identity mismatch; no cancellation attempted",
-    );
-  }
-  const timing = concludedWithoutJobs(run)
-    ? { ...NOT_STARTED }
-    : ciBudgetTiming(
-        run,
-        await client.workflowJobs(ref.runId, ref.attempt),
-        config.budgetMs,
-        now,
+  const assertMatchingRun = (candidate) => {
+    if (
+      Number(candidate.id) !== ref.runId ||
+      Number(candidate.run_attempt) !== ref.attempt ||
+      !/^[0-9a-f]{40}$/.test(candidate.head_sha ?? "")
+    ) {
+      throw new Error(
+        "CI budget: workflow identity mismatch; no cancellation attempted",
       );
+    }
+  };
+  assertMatchingRun(run);
+  const measureRun = async (targetRun) => {
+    const jobs = concludedWithoutJobs(targetRun)
+      ? []
+      : await client.workflowJobs(ref.runId, ref.attempt);
+    const measuredAt = options.now ?? Date.now();
+    const billedExempt = isBilledBudgetExempt(targetRun);
+    const trackBilled = config.billedMinutes !== null && !billedExempt;
+    const timing = concludedWithoutJobs(targetRun)
+      ? { ...NOT_STARTED }
+      : ciBudgetTiming(targetRun, jobs, config.budgetMs, measuredAt, {
+          trackBilled,
+        });
+    const wallExceeded = timing.exceeded;
+    const billedExceeded =
+      trackBilled && timing.billedMinutes > config.billedMinutes;
+    return {
+      now: measuredAt,
+      billedExempt,
+      timing,
+      wallExceeded,
+      billedExceeded,
+      exceeded: wallExceeded || billedExceeded,
+    };
+  };
+  let measurement = await measureRun(run);
+  // Wall/billed breaches inferred while active depend on the sampled clock; if
+  // the attempt already finished within budget before or during job lookup,
+  // re-evaluate from its completed snapshot before writing a sticky failure.
+  if (
+    measurement.exceeded &&
+    !options.completedRun &&
+    run.status !== "completed"
+  ) {
+    const freshRun = await client.workflowRun(ref.runId, ref.attempt);
+    assertMatchingRun(freshRun);
+    if (freshRun.head_sha !== run.head_sha) {
+      throw new Error(
+        "CI budget: workflow identity mismatch; no cancellation attempted",
+      );
+    }
+    if (freshRun.status === "completed") {
+      run = freshRun;
+      measurement = await measureRun(run);
+    } else if (measurement.billedExceeded) {
+      measurement = await measureRun(freshRun);
+    }
+  }
+  const { now, billedExempt, timing, wallExceeded, billedExceeded, exceeded } =
+    measurement;
   let updated = false;
   // The budget measures executed jobs. Until one has started (still queued,
   // skipped, or cancelled before starting) there is no duration to judge, so
   // claim nothing: such a run consumed no CI time, and a status would only
   // emit another status event.
   if (timing.startedAt !== null) {
+    const failureDescription =
+      billedExceeded && !wallExceeded
+        ? `CI exceeded ${config.billedMinutes} billed-minute budget (${timing.billedMinutes}m incl. OS multipliers); gate expensive runners or optimize.`
+        : `CI exceeded ${config.minutes}m budget; review for excess and optimize, not a longer timeout.`;
     updated = await reportCiBudgetStatus(client, run.head_sha, {
-      state: timing.exceeded ? "failure" : "success",
-      description: timing.exceeded
-        ? `CI exceeded ${config.minutes}m budget; review for excess and optimize, not a longer timeout.`
+      state: exceeded ? "failure" : "success",
+      description: exceeded
+        ? failureDescription
         : `No CI budget breach observed (${config.minutes}m limit); workflows may still be running.`,
       targetUrl: `https://github.com/${ref.owner}/${ref.repo}/actions/runs/${ref.runId}/attempts/${ref.attempt}`,
     });
@@ -391,7 +509,7 @@ export async function evaluateCiRun(env, ref, config, options = {}) {
   let cancelled = false;
   const cancelKey = queueKey(ref, CANCEL_PREFIX);
   if (
-    timing.exceeded &&
+    exceeded &&
     canCancel &&
     run.status !== "completed" &&
     !(await namespace.get(cancelKey))
@@ -430,20 +548,46 @@ export async function evaluateCiRun(env, ref, config, options = {}) {
     await settle(namespace, ref);
   } else if (options.fromSweep) {
     const expiration = expiresAt(config, now);
+    let nextCheckAt =
+      timing.deadline !== null && !exceeded
+        ? timing.deadline + 1
+        : now + SWEEP_INTERVAL_MS;
+    if (!exceeded && config.billedMinutes !== null && !billedExempt) {
+      if (timing.activeMultiplier > 0) {
+        const remainingBilled = Math.max(
+          0,
+          config.billedMinutes - timing.billedMinutes,
+        );
+        const msToBilledBreach = Math.max(
+          60_000,
+          Math.ceil(((remainingBilled + 1) * 60_000) / timing.activeMultiplier),
+        );
+        nextCheckAt = Math.min(nextCheckAt, now + msToBilledBreach);
+      }
+      // A run can sit between jobs (0x) or start on Linux (1x) before launching
+      // a 10x macOS job, so never defer past one sweep interval under billed cap.
+      nextCheckAt = Math.min(nextCheckAt, now + SWEEP_INTERVAL_MS);
+    }
     await namespace.put(key, "queued", {
       expiration,
       metadata: {
         ...ref,
         budgetMs: config.budgetMs,
+        billedMinutesLimit: config.billedMinutes,
         expiresAt: expiration,
-        nextCheckAt:
-          timing.deadline !== null && !timing.exceeded
-            ? timing.deadline + 1
-            : now + SWEEP_INTERVAL_MS,
+        nextCheckAt,
       },
     });
   }
-  return { updated, cancelled, completed, ...timing };
+  return {
+    updated,
+    cancelled,
+    completed,
+    ...timing,
+    exceeded,
+    wallExceeded,
+    billedExceeded,
+  };
 }
 
 export async function handleCiBudgetEvent(
@@ -536,6 +680,8 @@ export async function sweepCiBudgetRuns(env, options = {}) {
           queueKey(key.metadata) === key.name &&
           Number.isFinite(key.metadata.nextCheckAt) &&
           (key.metadata.budgetMs !== config.budgetMs ||
+            (key.metadata.billedMinutesLimit ?? null) !==
+              config.billedMinutes ||
             key.metadata.nextCheckAt <= now),
       )
       .sort(
@@ -550,7 +696,6 @@ export async function sweepCiBudgetRuns(env, options = {}) {
       try {
         const result = await evaluateCiRun(env, entry.metadata, config, {
           ...options,
-          now,
           fromSweep: true,
         });
         summary.updated += Number(result.updated);
@@ -569,6 +714,7 @@ export async function sweepCiBudgetRuns(env, options = {}) {
             metadata: {
               ...entry.metadata,
               budgetMs: config.budgetMs,
+              billedMinutesLimit: config.billedMinutes,
               expiresAt: expiration,
               nextCheckAt: now + SWEEP_INTERVAL_MS,
             },

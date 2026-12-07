@@ -1201,3 +1201,333 @@ test("the Worker verifies signatures before routing Actions events", async () =>
   );
   await Promise.all(tasks);
 });
+
+test("CI_BILLED_BUDGET_MINUTES catches 10x macOS and 2x Windows burn early while exempting manual/release runs", async () => {
+  for (const bad of ["0", "-5", "10.5", "abc"]) {
+    const cfg = resolveCiBudgetConfig({
+      CI_BUDGET_MINUTES: "10",
+      CI_BILLED_BUDGET_MINUTES: bad,
+    });
+    assert.equal(cfg.enabled, false, bad);
+    assert.match(cfg.error, /CI_BILLED_BUDGET_MINUTES/);
+  }
+
+  // Automatic status-triggered run running macOS for 2m01s -> ceil(2.02)*10 = 30 billed min > 20 cap.
+  const f = fixture({
+    mode: "cancel",
+    run: { event: "status", path: ".github/workflows/ci.yml" },
+    jobs: [
+      {
+        status: "in_progress",
+        labels: ["macos-15"],
+        started_at: iso(0),
+        completed_at: null,
+      },
+    ],
+  });
+  f.env.CI_BILLED_BUDGET_MINUTES = "20";
+  const res = await evaluateCiRun(f.env, ref, resolveCiBudgetConfig(f.env), {
+    ...f.options,
+    now: start + 121_000,
+  });
+  assert.equal(res.billedMinutes, 30);
+  assert.equal(res.wallExceeded, false);
+  assert.equal(res.billedExceeded, true);
+  assert.equal(res.exceeded, true);
+  assert.deepEqual(f.calls.cancel, [ref.runId]);
+  assert.match(f.calls.writes[0].description, /20 billed-minute budget \(30m/);
+
+  // Explicit workflow_dispatch or release workflow is exempt from billed-minute cap (still subject to wall cap).
+  for (const runOverride of [
+    { event: "workflow_dispatch", path: ".github/workflows/ci.yml" },
+    { event: "push", path: ".github/workflows/release-windows.yml" },
+  ]) {
+    const exempt = fixture({
+      mode: "cancel",
+      run: runOverride,
+      jobs: [
+        {
+          status: "in_progress",
+          labels: ["macos-15", "windows-latest"],
+          started_at: iso(0),
+          completed_at: null,
+        },
+      ],
+    });
+    exempt.env.CI_BILLED_BUDGET_MINUTES = "20";
+    const exemptRes = await evaluateCiRun(
+      exempt.env,
+      ref,
+      resolveCiBudgetConfig(exempt.env),
+      { ...exempt.options, now: start + 121_000 },
+    );
+    assert.equal(exemptRes.billedExceeded, false);
+    assert.equal(exemptRes.exceeded, false);
+    assert.deepEqual(exempt.calls.cancel, []);
+  }
+});
+
+test("CI billed budget tracks xcode runners, rejects missing job completion times, samples post-fetch clock, and refreshes sweep on cap changes", async () => {
+  // 1. xcode-* labels bill at 10x just like macos-* labels.
+  const xcode = fixture({
+    mode: "cancel",
+    run: { event: "status", path: ".github/workflows/ci.yml" },
+    jobs: [
+      {
+        status: "in_progress",
+        labels: ["xcode-27"],
+        started_at: iso(0),
+        completed_at: null,
+      },
+    ],
+  });
+  xcode.env.CI_BILLED_BUDGET_MINUTES = "20";
+  const xcodeRes = await evaluateCiRun(
+    xcode.env,
+    ref,
+    resolveCiBudgetConfig(xcode.env),
+    { ...xcode.options, now: start + 121_000 },
+  );
+  assert.equal(xcodeRes.billedMinutes, 30);
+  assert.equal(xcodeRes.billedExceeded, true);
+  assert.deepEqual(xcode.calls.cancel, [ref.runId]);
+
+  // 2. Completed job missing completed_at under active billed tracking retries instead of billing until now;
+  // wall-only tracking stays unaffected while the run is still in_progress.
+  const missingCompletedJob = [
+    {
+      status: "completed",
+      labels: ["macos-15"],
+      started_at: iso(0),
+      completed_at: null,
+    },
+    {
+      status: "in_progress",
+      labels: ["ubuntu-latest"],
+      started_at: iso(10_000),
+      completed_at: null,
+    },
+  ];
+  assert.doesNotThrow(() =>
+    ciBudgetTiming(
+      { status: "in_progress" },
+      missingCompletedJob,
+      600_000,
+      start + 120_000,
+    ),
+  );
+  assert.throws(
+    () =>
+      ciBudgetTiming(
+        { status: "in_progress" },
+        missingCompletedJob,
+        600_000,
+        start + 120_000,
+        { trackBilled: true },
+      ),
+    /incomplete job completion times/,
+  );
+
+  // 3. Date.now is sampled after workflowJobs returns so jobs finishing during fetch are accepted.
+  const realNow = Date.now;
+  let fakeClock = start + 10_000;
+  Date.now = () => fakeClock;
+  try {
+    const postFetch = fixture({
+      mode: "report",
+      run: { event: "status", path: ".github/workflows/ci.yml" },
+      jobs: [
+        {
+          status: "completed",
+          labels: ["ubuntu-latest"],
+          started_at: iso(0),
+          completed_at: iso(15_000),
+        },
+        {
+          status: "in_progress",
+          labels: ["ubuntu-latest"],
+          started_at: iso(20_000),
+          completed_at: null,
+        },
+      ],
+    });
+    postFetch.env.CI_BILLED_BUDGET_MINUTES = "20";
+    const origClientFactory = postFetch.options.clientFactory;
+    const timingRes = await evaluateCiRun(
+      postFetch.env,
+      ref,
+      resolveCiBudgetConfig(postFetch.env),
+      {
+        ...postFetch.options,
+        now: undefined,
+        clientFactory: (...args) => {
+          const client = origClientFactory(...args);
+          const origJobs = client.workflowJobs.bind(client);
+          client.workflowJobs = async (...jobArgs) => {
+            fakeClock = start + 25_000;
+            return origJobs(...jobArgs);
+          };
+          return client;
+        },
+      },
+    );
+    assert.equal(timingRes.billedMinutes, 2);
+    assert.equal(timingRes.exceeded, false);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 4. Low active multiplier caps nextCheckAt at SWEEP_INTERVAL_MS (3m), and changing CI_BILLED_BUDGET_MINUTES invalidates cached nextCheckAt.
+  const sweepFix = fixture({
+    mode: "cancel",
+    run: { event: "status", path: ".github/workflows/ci.yml" },
+    jobs: [
+      {
+        status: "in_progress",
+        labels: ["ubuntu-latest"],
+        started_at: iso(0),
+        completed_at: null,
+      },
+    ],
+  });
+  sweepFix.env.CI_BILLED_BUDGET_MINUTES = "20";
+  const sweepCfg = resolveCiBudgetConfig(sweepFix.env);
+  await evaluateCiRun(sweepFix.env, ref, sweepCfg, {
+    ...sweepFix.options,
+    fromSweep: true,
+    now: start + 1_000,
+  });
+  const stored = [...sweepFix.env.PENDING_REVIEWS.records.values()][0].metadata;
+  assert.equal(stored.billedMinutesLimit, 20);
+  assert.ok(stored.nextCheckAt <= start + 1_000 + 180_000);
+
+  // Simulate config tightened from 20 -> 10 while nextCheckAt is still in the future.
+  sweepFix.env.CI_BILLED_BUDGET_MINUTES = "10";
+  const tighterSummary = await sweepCiBudgetRuns(sweepFix.env, {
+    ...sweepFix.options,
+    now: start + 2_000,
+  });
+  assert.equal(tighterSummary.runs, 1);
+
+  // 5. Run finishing within budget just as workflowJobs pushes clock past cap must not sticky-fail.
+  let raceClock = start + 58_000;
+  Date.now = () => raceClock;
+  try {
+    const finishInTime = fixture({ mode: "report" });
+    finishInTime.env.CI_BUDGET_MINUTES = "1";
+    const origClientFactory = finishInTime.options.clientFactory;
+    const res = await evaluateCiRun(
+      finishInTime.env,
+      ref,
+      resolveCiBudgetConfig(finishInTime.env),
+      {
+        ...finishInTime.options,
+        now: undefined,
+        clientFactory: (...args) => {
+          const client = origClientFactory(...args);
+          client.workflowRun = async () => ({
+            ...finishInTime.live,
+            status: raceClock >= start + 59_000 ? "completed" : "in_progress",
+          });
+          client.workflowJobs = async () => {
+            if (raceClock < start + 61_000) {
+              raceClock = start + 61_000;
+              return [
+                {
+                  status: "in_progress",
+                  started_at: iso(0),
+                  completed_at: null,
+                },
+              ];
+            }
+            return [
+              {
+                status: "completed",
+                started_at: iso(0),
+                completed_at: iso(59_000),
+              },
+            ];
+          };
+          return client;
+        },
+      },
+    );
+    assert.equal(res.elapsedMs, 59_000);
+    assert.equal(res.exceeded, false);
+    assert.equal(finishInTime.calls.writes.at(-1)?.state, "success");
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 6. Active attempt whose expensive macOS job finished at 119s while Ubuntu continues must not false-fail on stale job timing.
+  let activeClock = start + 118_000;
+  Date.now = () => activeClock;
+  try {
+    const activeBilledFinish = fixture({
+      mode: "cancel",
+      run: { event: "status", path: ".github/workflows/ci.yml" },
+    });
+    activeBilledFinish.env.CI_BILLED_BUDGET_MINUTES = "25";
+    const origClientFactory = activeBilledFinish.options.clientFactory;
+    let jobReadCount = 0;
+    const res = await evaluateCiRun(
+      activeBilledFinish.env,
+      ref,
+      resolveCiBudgetConfig(activeBilledFinish.env),
+      {
+        ...activeBilledFinish.options,
+        now: undefined,
+        clientFactory: (...args) => {
+          const client = origClientFactory(...args);
+          client.workflowRun = async () => ({
+            ...activeBilledFinish.live,
+            status: "in_progress",
+          });
+          client.workflowJobs = async () => {
+            jobReadCount += 1;
+            if (jobReadCount === 1) {
+              activeClock = start + 121_000;
+              return [
+                {
+                  status: "in_progress",
+                  labels: ["macos-15"],
+                  started_at: iso(0),
+                  completed_at: null,
+                },
+                {
+                  status: "in_progress",
+                  labels: ["ubuntu-latest"],
+                  started_at: iso(0),
+                  completed_at: null,
+                },
+              ];
+            }
+            return [
+              {
+                status: "completed",
+                labels: ["macos-15"],
+                started_at: iso(0),
+                completed_at: iso(119_000),
+              },
+              {
+                status: "in_progress",
+                labels: ["ubuntu-latest"],
+                started_at: iso(0),
+                completed_at: null,
+              },
+            ];
+          };
+          return client;
+        },
+      },
+    );
+    assert.equal(jobReadCount, 2);
+    assert.equal(res.billedMinutes, 23);
+    assert.equal(res.billedExceeded, false);
+    assert.equal(res.exceeded, false);
+    assert.equal(activeBilledFinish.calls.writes.at(-1)?.state, "success");
+    assert.deepEqual(activeBilledFinish.calls.cancel, []);
+  } finally {
+    Date.now = realNow;
+  }
+});

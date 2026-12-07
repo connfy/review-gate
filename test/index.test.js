@@ -961,3 +961,134 @@ test("scheduled pending sweep does not spend two slots on stale heads of one PR"
   assert.equal(summary.queued, 2);
   assert.equal(summary.pullRequests, 1);
 });
+
+test("reportStatus skips closed pull requests and unchanged existing statuses", async () => {
+  const closedWrites = [];
+  const closedPublished = await reportStatus(
+    {
+      async pullRequest() {
+        return {
+          state: "closed",
+          head: { sha: settledSha },
+          base: { sha: settledBaseSha },
+        };
+      },
+      async setStatus(...args) {
+        closedWrites.push(args);
+      },
+    },
+    {
+      prNumber: 144,
+      sha: settledSha,
+      baseSha: settledBaseSha,
+      state: "success",
+      description: "Review gate passed.",
+      targetUrl: "https://github.com/connfy/rmo-center/pull/144",
+    },
+  );
+  assert.equal(closedPublished, false);
+  assert.equal(closedWrites.length, 0);
+
+  const dupWrites = [];
+  const dupPublished = await reportStatus(
+    {
+      async pullRequest() {
+        return {
+          state: "open",
+          head: { sha: settledSha },
+          base: { sha: settledBaseSha },
+        };
+      },
+      async latestStatusForContext() {
+        return {
+          state: "success",
+          description: "Review gate passed.",
+          target_url: "https://github.com/connfy/rmo-center/pull/145",
+        };
+      },
+      async setStatus(...args) {
+        dupWrites.push(args);
+      },
+    },
+    {
+      prNumber: 145,
+      sha: settledSha,
+      baseSha: settledBaseSha,
+      state: "success",
+      description: "Review gate passed.",
+      targetUrl: "https://github.com/connfy/rmo-center/pull/145",
+    },
+  );
+  assert.equal(dupPublished, false);
+  assert.equal(dupWrites.length, 0);
+
+  // Even if the previous status changed or a concurrent merge moved the PR base
+  // while reading latestStatusForContext, the live PR recheck prevents stale success.
+  let currentBaseSha = settledBaseSha;
+  const raceWrites = [];
+  const racePublished = await reportStatus(
+    {
+      async latestStatusForContext() {
+        currentBaseSha = "d".repeat(40);
+        return { state: "pending", description: "Waiting for review" };
+      },
+      async pullRequest() {
+        return {
+          state: "open",
+          head: { sha: settledSha },
+          base: { sha: currentBaseSha },
+        };
+      },
+      async setStatus(...args) {
+        raceWrites.push(args);
+      },
+    },
+    {
+      prNumber: 146,
+      sha: settledSha,
+      baseSha: settledBaseSha,
+      state: "success",
+      description: "Review gate passed.",
+      targetUrl: "https://github.com/connfy/rmo-center/pull/146",
+    },
+  );
+  assert.equal(racePublished, false);
+  assert.equal(raceWrites.length, 1);
+  assert.equal(raceWrites[0][1].state, "failure");
+
+  // Even when an earlier matching success status exists, a concurrent base
+  // advance must fail closed rather than leaving the stale success intact.
+  const staleSuccessWrites = [];
+  const staleSuccessPublished = await reportStatus(
+    {
+      async latestStatusForContext() {
+        return {
+          state: "success",
+          description: "Review gate passed.",
+          target_url: "https://github.com/connfy/rmo-center/pull/147",
+        };
+      },
+      async pullRequest() {
+        return {
+          state: "open",
+          head: { sha: settledSha },
+          base: { sha: "e".repeat(40) },
+        };
+      },
+      async setStatus(...args) {
+        staleSuccessWrites.push(args);
+      },
+    },
+    {
+      prNumber: 147,
+      sha: settledSha,
+      baseSha: settledBaseSha,
+      state: "success",
+      description: "Review gate passed.",
+      targetUrl: "https://github.com/connfy/rmo-center/pull/147",
+    },
+  );
+  assert.equal(staleSuccessPublished, false);
+  assert.equal(staleSuccessWrites.length, 1);
+  assert.equal(staleSuccessWrites[0][1].state, "failure");
+});

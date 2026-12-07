@@ -19,6 +19,7 @@ STATUS_CONTEXT = "review-gate/codex-clean"
 # CI duration budgeting is opt-in and deployment-wide (no repository overrides).
 # Leave CI_BUDGET_MINUTES absent to preserve existing deployments. To activate:
 # CI_BUDGET_MINUTES = "10"
+# CI_BILLED_BUDGET_MINUTES = "20" # optional positive int limit on OS-multiplied billed minutes (10x macOS, 2x Windows)
 # CI_BUDGET_MODE = "report" # or "cancel", requiring approved Actions: write
 # CI_BUDGET_STATUS_CONTEXT = "review-gate/ci-budget"
 # SWEEP_MAX_CI_RUNS = "2" # separate per-sweep cap, independent of both PR queues
